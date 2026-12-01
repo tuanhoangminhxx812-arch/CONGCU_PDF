@@ -336,7 +336,24 @@ def _parse_json_from_gemini(raw_text: str) -> dict[str, Any]:
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
+def _create_gemini_client(api_key: str):
+    """Khởi tạo Gemini client dùng api_version='v1beta' để hỗ trợ JSON mode ổn định."""
+    from google import genai
+    from google.genai import types
+
+    return genai.Client(
+        api_key=api_key.strip(),
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
 
 
 def _image_to_png_bytes(img: Image.Image) -> bytes:
@@ -353,7 +370,6 @@ def ocr_pdf_to_docx_gemini(
     progress_callback: ProgressCallback | None = None,
 ) -> bytes:
     """Dùng Google Gemini AI để đọc PDF scan có bố cục/bảng biểu phức tạp và xuất sang Word (.docx)."""
-    from google import genai
     from google.genai import types
 
     if not api_key or not api_key.strip():
@@ -363,7 +379,7 @@ def ocr_pdf_to_docx_gemini(
     if not is_valid:
         raise ValueError(err)
 
-    client = genai.Client(api_key=api_key.strip())
+    client = _create_gemini_client(api_key)
     document = _init_clean_docx()
 
     prompt = (
@@ -400,7 +416,6 @@ def ocr_pdf_to_docx_gemini(
                         prompt,
                     ],
                     config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
                         temperature=0.1,
                     ),
                 )
@@ -477,7 +492,6 @@ def ocr_pdf_to_excel_gemini(
     progress_callback: ProgressCallback | None = None,
 ) -> tuple[bytes, int]:
     """Dùng Google Gemini AI để trích xuất bảng biểu từ PDF scan sang Excel (.xlsx) chuẩn định dạng."""
-    from google import genai
     from google.genai import types
 
     if not api_key or not api_key.strip():
@@ -487,7 +501,7 @@ def ocr_pdf_to_excel_gemini(
     if not is_valid:
         raise ValueError(err)
 
-    client = genai.Client(api_key=api_key.strip())
+    client = _create_gemini_client(api_key)
     extracted_sheets: list[tuple[str, list[list[Any]]]] = []
 
     prompt = (
@@ -528,7 +542,6 @@ def ocr_pdf_to_excel_gemini(
                         prompt,
                     ],
                     config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
                         temperature=0.1,
                     ),
                 )

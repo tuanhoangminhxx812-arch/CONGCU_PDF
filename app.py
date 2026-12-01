@@ -5,6 +5,7 @@ Triển khai sẵn sàng trên Streamlit Community Cloud (GitHub) và chạy t�
 
 from __future__ import annotations
 
+import os
 import pathlib
 
 import streamlit as st
@@ -134,6 +135,17 @@ def render_header(title: str, subtitle: str) -> None:
     )
 
 
+def get_default_gemini_api_key() -> str:
+    """Lấy Gemini API Key dùng chung từ Streamlit Secrets hoặc biến môi trường (nếu đã cấu hình)."""
+    try:
+        secret_key = st.secrets.get("GEMINI_API_KEY", "")
+        if secret_key and str(secret_key).strip():
+            return str(secret_key).strip()
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
 # ---------------------------------------------------------------------------
 # Thanh điều hướng bên trái (Sidebar)
 # ---------------------------------------------------------------------------
@@ -144,6 +156,8 @@ MENU_ITEMS = [
     "📊 PDF sang Excel (.xlsx)",
     "📑 Word & Excel sang PDF",
 ]
+
+shared_api_key = get_default_gemini_api_key()
 
 with st.sidebar:
     st.title("📄 Xử lý PDF & Văn bản")
@@ -157,25 +171,37 @@ with st.sidebar:
 
     st.divider()
     st.subheader("✨ Cấu hình AI (Tùy chọn)")
-    gemini_api_key = st.text_input(
-        "Gemini API Key",
-        type="password",
-        placeholder="Nhập API Key nếu dùng OCR AI...",
-        help=(
-            "Không bắt buộc. Nhập Gemini API Key giúp nhận diện file PDF scan có "
-            "bảng biểu phức tạp chính xác hơn hẳn khi chuyển sang Word/Excel."
-        ),
-    )
+
+    if shared_api_key:
+        st.success("Đã cấu hình sẵn Gemini AI dùng chung.", icon="✅")
+        with st.expander("Nhập API Key riêng (nếu muốn đổi)", expanded=False):
+            custom_api_key = st.text_input(
+                "Gemini API Key riêng",
+                type="password",
+                placeholder="Để trống để dùng key mặc định...",
+            )
+        gemini_api_key = custom_api_key.strip() or shared_api_key
+    else:
+        gemini_api_key = st.text_input(
+            "Gemini API Key",
+            type="password",
+            placeholder="Nhập API Key nếu dùng OCR AI...",
+            help=(
+                "Không bắt buộc. Nhập Gemini API Key giúp nhận diện file PDF scan có "
+                "bảng biểu phức tạp chính xác hơn hẳn khi chuyển sang Word/Excel."
+            ),
+        ).strip()
 
     gemini_model = DEFAULT_GEMINI_MODEL
-    if gemini_api_key.strip():
+    if gemini_api_key:
         gemini_model = st.selectbox(
             "Mô hình Gemini",
             options=["gemini-2.5-flash", "gemini-2.5-pro"],
             index=0,
             help="gemini-2.5-flash xử lý nhanh và tiết kiệm; gemini-2.5-pro phù hợp bảng rất phức tạp.",
         )
-        st.success("Đã sẵn sàng chế độ OCR bằng Gemini AI.", icon="✅")
+        if not shared_api_key:
+            st.success("Đã sẵn sàng chế độ OCR bằng Gemini AI.", icon="✅")
     else:
         st.caption(
             "Chưa có key? Lấy miễn phí tại "
