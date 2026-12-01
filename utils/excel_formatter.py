@@ -188,12 +188,22 @@ def _estimate_display_length(value: Any, num_format: str | None) -> int:
 
 
 def build_formatted_workbook(
-    sheets_data: list[tuple[str, list[list[Any]]]],
+    sheets_data: list[tuple[str, list[list[Any]]]] | list[dict[str, Any]],
 ) -> bytes:
-    """Tạo file Excel (.xlsx) đã định dạng chuẩn từ danh sách (tên_sheet, dữ_liệu_bảng).
+    """Tạo file Excel (.xlsx) đã định dạng chuẩn từ danh sách bảng.
 
-    Tham số:
-        sheets_data: Danh sách các tuple (sheet_name, rows), với rows là list các hàng.
+    Hỗ trợ 2 dạng đầu vào cho mỗi sheet:
+    1. Tuple đơn giản: (sheet_name, rows)
+    2. Dict nâng cao (giữ bố cục báo cáo gốc):
+       {
+           "name": "Ten_sheet",
+           "title_lines": ["TIÊU ĐỀ BÁO CÁO", "Đơn vị tính: đồng"],
+           "rows": [[...], [...]],
+           "header_row_count": 1,
+           "bold_rows": [0, 5],
+           "col_aligns": ["center", "left", "right"],
+           "merges": [{"start_row": 0, "start_col": 0, "end_row": 1, "end_col": 0}],
+       }
 
     Trả về:
         Nội dung file .xlsx dạng bytes.
@@ -208,7 +218,23 @@ def build_formatted_workbook(
     if not sheets_data:
         sheets_data = [("Ket_qua", [["Không tìm thấy bảng dữ liệu nào."]])]
 
-    for raw_name, rows in sheets_data:
+    for item in sheets_data:
+        if isinstance(item, dict):
+            raw_name = item.get("name", "Sheet")
+            rows = item.get("rows", [])
+            title_lines = [str(t).strip() for t in (item.get("title_lines") or []) if str(t).strip()]
+            header_row_count = int(item.get("header_row_count", 1) or 1)
+            bold_rows = set(int(r) for r in (item.get("bold_rows") or []) if isinstance(r, int))
+            col_aligns = list(item.get("col_aligns") or [])
+            merges = list(item.get("merges") or [])
+        else:
+            raw_name, rows = item
+            title_lines = []
+            header_row_count = 1
+            bold_rows = set()
+            col_aligns = []
+            merges = []
+
         sheet_name = sanitize_sheet_name(raw_name, used_names)
         ws = wb.create_sheet(title=sheet_name)
 
@@ -221,14 +247,52 @@ def build_formatted_workbook(
             max_cols = 1
 
         col_max_widths = [10] * max_cols
+        table_start_row = 1
 
-        for row_idx, row in enumerate(cleaned_rows, start=1):
-            is_header = row_idx == 1 and len(cleaned_rows) > 1
+        # Ghi các dòng tiêu đề báo cáo phía trên bảng (nếu có), tự động merge ngang & căn giữa
+        if title_lines:
+            for t_idx, title_text in enumerate(title_lines, start=1):
+                cell = ws.cell(row=t_idx, column=1, value=title_text)
+                is_main_title = t_idx == 1
+                cell.font = Font(
+                    name=FONT_NAME,
+                    size=13 if is_main_title else FONT_SIZE,
+                    bold=is_main_title,
+                    italic=(not is_main_title and "đơn vị" in title_text.lower()),
+                    color="0F172A",
+                )
+                cell.alignment = Alignment(
+                    horizontal="right" if "đơn vị" in title_text.lower() else "center",
+                    vertical="center",
+                    wrap_text=True,
+                )
+                if max_cols > 1:
+                    ws.merge_cells(
+                        start_row=t_idx,
+                        start_column=1,
+                        end_row=t_idx,
+                        end_column=max_cols,
+                    )
+                ws.row_dimensions[t_idx].height = 24 if is_main_title else 20
+            table_start_row = len(title_lines) + 2  # Chừa 1 dòng trống trước bảng
+
+        effective_header_count = min(max(header_row_count, 1), len(cleaned_rows)) if len(cleaned_rows) > 1 else 0
+
+        for data_r_idx, row in enumerate(cleaned_rows):
+            excel_row = table_start_row + data_r_idx
+            is_header = data_r_idx < effective_header_count
+            is_bold_row = is_header or (data_r_idx in bold_rows)
             padded_row = row + [""] * (max_cols - len(row))
             max_lines_in_row = 1
 
+            # Tự động nhận diện dòng Tổng cộng để in đậm gọn gàng
+            row_joined = " ".join(str(c or "") for c in padded_row).lower()
+            if not is_bold_row and any(kw in row_joined for kw in ("tổng cộng", "tổng số", "cộng:", "tổng:")):
+                is_bold_row = True
+
             for col_idx, raw_cell in enumerate(padded_row, start=1):
-                cell = ws.cell(row=row_idx, column=col_idx)
+                cell = ws.cell(row=excel_row, column=col_idx)
+                col_align_hint = col_aligns[col_idx - 1].lower() if col_idx - 1 < len(col_aligns) else None
 
                 if is_header:
                     val = "" if raw_cell is None else str(raw_cell).strip()
@@ -245,7 +309,7 @@ def build_formatted_workbook(
                 else:
                     typed_val, num_fmt = parse_cell_value(raw_cell)
                     cell.value = typed_val
-                    cell.font = _BODY_FONT
+                    cell.font = _HEADER_FONT if is_bold_row else _BODY_FONT
                     if num_fmt:
                         cell.number_format = num_fmt
 
@@ -253,8 +317,13 @@ def build_formatted_workbook(
                     text_str = str(typed_val)
                     has_multiline = "\n" in text_str or len(text_str) > 45
 
+                    if col_align_hint in ("left", "center", "right"):
+                        h_align = col_align_hint
+                    else:
+                        h_align = "right" if is_numeric else "left"
+
                     cell.alignment = Alignment(
-                        horizontal="right" if is_numeric else "left",
+                        horizontal=h_align,
                         vertical="center",
                         wrap_text=has_multiline,
                     )
@@ -273,18 +342,40 @@ def build_formatted_workbook(
 
             # Điều chỉnh chiều cao hàng gọn gàng cho cỡ chữ 12
             if is_header:
-                ws.row_dimensions[row_idx].height = max(24, max_lines_in_row * 18)
+                ws.row_dimensions[excel_row].height = max(24, max_lines_in_row * 18)
             else:
-                ws.row_dimensions[row_idx].height = max(20, min(max_lines_in_row * 18, 120))
+                ws.row_dimensions[excel_row].height = max(20, min(max_lines_in_row * 18, 120))
+
+        # Áp dụng gộp ô (merged cells) nếu bảng có tiêu đề gộp nhiều tầng
+        for m in merges:
+            try:
+                sr = int(m["start_row"])
+                sc = int(m["start_col"])
+                er = int(m["end_row"])
+                ec = int(m["end_col"])
+                if (
+                    0 <= sr <= er < len(cleaned_rows)
+                    and 0 <= sc <= ec < max_cols
+                    and (sr != er or sc != ec)
+                ):
+                    ws.merge_cells(
+                        start_row=table_start_row + sr,
+                        start_column=sc + 1,
+                        end_row=table_start_row + er,
+                        end_column=ec + 1,
+                    )
+            except Exception:
+                continue
 
         # Auto-fit độ rộng từng cột
         for col_idx, width in enumerate(col_max_widths, start=1):
             col_letter = get_column_letter(col_idx)
             ws.column_dimensions[col_letter].width = width
 
-        # Cố định dòng tiêu đề nếu bảng có nhiều hơn 1 dòng
-        if len(cleaned_rows) > 1:
-            ws.freeze_panes = "A2"
+        # Cố định dòng tiêu đề bảng nếu có nhiều hơn 1 dòng dữ liệu
+        if len(cleaned_rows) > effective_header_count and effective_header_count > 0:
+            freeze_row = table_start_row + effective_header_count
+            ws.freeze_panes = f"A{freeze_row}"
 
     output = io.BytesIO()
     wb.save(output)

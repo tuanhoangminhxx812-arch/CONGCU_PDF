@@ -18,9 +18,10 @@ import fitz  # PyMuPDF
 import pytesseract
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Pt
+from docx.shared import Cm, Pt, RGBColor
 from PIL import Image
 
 from utils.excel_formatter import build_formatted_workbook
@@ -85,11 +86,22 @@ def render_pdf_page_to_image(doc: fitz.Document, page_index: int, dpi: int = 250
 
 
 def _init_clean_docx() -> Document:
-    """Khởi tạo tài liệu Word với font mặc định Times New Roman cỡ 12."""
+    """Khởi tạo tài liệu Word khổ A4 chuẩn hành chính (Times New Roman, lề chuẩn NĐ 30/2020)."""
     document = Document()
+
+    # Khổ giấy A4 và căn lề chuẩn văn bản hành chính Việt Nam
+    for section in document.sections:
+        section.page_width = Cm(21.0)
+        section.page_height = Cm(29.7)
+        section.top_margin = Cm(2.0)
+        section.bottom_margin = Cm(2.0)
+        section.left_margin = Cm(3.0)
+        section.right_margin = Cm(2.0)
+
     normal_style = document.styles["Normal"]
     normal_style.font.name = "Times New Roman"
-    normal_style.font.size = Pt(12)
+    normal_style.font.size = Pt(13)
+    normal_style.font.color.rgb = RGBColor(0, 0, 0)
     # Thiết lập font cho bộ ký tự Đông Á / Unicode tiếng Việt
     rpr = normal_style.element.get_or_add_rPr()
     rfonts = rpr.find(qn("w:rFonts"))
@@ -99,7 +111,79 @@ def _init_clean_docx() -> Document:
     rfonts.set(qn("w:ascii"), "Times New Roman")
     rfonts.set(qn("w:hAnsi"), "Times New Roman")
     rfonts.set(qn("w:cs"), "Times New Roman")
+    rfonts.set(qn("w:eastAsia"), "Times New Roman")
     return document
+
+
+def _set_run_font(
+    run,
+    size_pt: float = 13,
+    bold: bool = False,
+    italic: bool = False,
+    underline: bool = False,
+) -> None:
+    """Áp dụng font Times New Roman màu đen chuẩn và thuộc tính định dạng cho run."""
+    run.font.name = "Times New Roman"
+    run.font.size = Pt(size_pt)
+    run.font.color.rgb = RGBColor(0, 0, 0)
+    run.bold = bool(bold)
+    run.italic = bool(italic)
+    run.underline = bool(underline)
+    rpr = run._r.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    rfonts.set(qn("w:ascii"), "Times New Roman")
+    rfonts.set(qn("w:hAnsi"), "Times New Roman")
+    rfonts.set(qn("w:cs"), "Times New Roman")
+
+
+_ALIGN_MAP = {
+    "left": WD_ALIGN_PARAGRAPH.LEFT,
+    "center": WD_ALIGN_PARAGRAPH.CENTER,
+    "right": WD_ALIGN_PARAGRAPH.RIGHT,
+    "justify": WD_ALIGN_PARAGRAPH.JUSTIFY,
+}
+
+
+def _add_formatted_paragraph(
+    container,
+    item: dict[str, Any],
+    default_size: float = 13,
+    default_space_after: float = 4,
+    first_para: Any = None,
+):
+    """Thêm 1 đoạn văn với đầy đủ căn lề, thụt đầu dòng, cỡ chữ, đậm/nghiêng/gạch chân."""
+    text = str(item.get("text", "")).strip()
+    p = first_para if first_para is not None else container.add_paragraph()
+
+    align_str = str(item.get("align", "left")).lower().strip()
+    p.alignment = _ALIGN_MAP.get(align_str, WD_ALIGN_PARAGRAPH.LEFT)
+
+    pf = p.paragraph_format
+    pf.space_before = Pt(float(item.get("space_before", 0) or 0))
+    pf.space_after = Pt(float(item.get("space_after", default_space_after) if item.get("space_after") is not None else default_space_after))
+    pf.line_spacing = 1.15
+
+    if item.get("first_line_indent"):
+        pf.first_line_indent = Cm(1.27)
+
+    try:
+        size_pt = float(item.get("size", default_size) or default_size)
+        size_pt = min(max(size_pt, 9.0), 22.0)
+    except Exception:
+        size_pt = default_size
+
+    run = p.add_run(text)
+    _set_run_font(
+        run,
+        size_pt=size_pt,
+        bold=bool(item.get("bold", False)),
+        italic=bool(item.get("italic", False)),
+        underline=bool(item.get("underline", False)),
+    )
+    return p
 
 
 def _set_docx_table_borders(table) -> None:
@@ -111,9 +195,36 @@ def _set_docx_table_borders(table) -> None:
         border.set(qn("w:val"), "single")
         border.set(qn("w:sz"), "4")
         border.set(qn("w:space"), "0")
-        border.set(qn("w:color"), "333333")
+        border.set(qn("w:color"), "000000")
         borders.append(border)
     tbl_pr.append(borders)
+
+
+def _set_docx_table_borderless(table) -> None:
+    """Xóa toàn bộ đường viền của bảng (dùng cho bố cục 2 cột: Quốc hiệu/Cơ quan, Nơi nhận/Chữ ký)."""
+    tbl_pr = table._tbl.tblPr
+    borders = OxmlElement("w:tblBorders")
+    for border_name in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        border = OxmlElement(f"w:{border_name}")
+        border.set(qn("w:val"), "none")
+        border.set(qn("w:sz"), "0")
+        border.set(qn("w:space"), "0")
+        border.set(qn("w:color"), "auto")
+        borders.append(border)
+    tbl_pr.append(borders)
+
+
+def _set_cell_width_cm(cell, width_cm: float) -> None:
+    """Thiết lập độ rộng cố định cho ô trong bảng Word."""
+    cell.width = Cm(width_cm)
+    tc_pr = cell._tc.get_or_add_tcPr()
+    tc_w = tc_pr.find(qn("w:tcW"))
+    if tc_w is None:
+        tc_w = OxmlElement("w:tcW")
+        tc_pr.append(tc_w)
+    # 1 cm ≈ 567 twips
+    tc_w.set(qn("w:w"), str(int(round(width_cm * 567))))
+    tc_w.set(qn("w:type"), "dxa")
 
 
 def _resolve_tesseract_lang(requested_lang: str) -> str:
@@ -383,18 +494,55 @@ def ocr_pdf_to_docx_gemini(
     document = _init_clean_docx()
 
     prompt = (
-        "Hãy đọc chính xác toàn bộ nội dung tiếng Việt/tiếng Anh trong ảnh trang tài liệu này, "
-        "giữ nguyên cấu trúc tiêu đề, đoạn văn và đặc biệt là các bảng biểu.\n"
-        "Chỉ trả về DUY NHẤT một JSON hợp lệ theo đúng cấu trúc sau (không giải thích thêm):\n"
+        "Bạn là chuyên gia số hóa và trình bày văn bản hành chính Việt Nam chuẩn xác theo bản gốc.\n"
+        "Hãy phân tích ảnh trang tài liệu này và tái tạo ĐẦY ĐỦ NỘI DUNG KÈM BỐ CỤC, CĂN LỀ, ĐẬM/NGHIÊNG, CỠ CHỮ giống hệt bản gốc.\n\n"
+        "QUY TẮC BẮT BUỘC VỀ BỐ CỤC:\n"
+        "1. Nếu có 2 khối nội dung nằm SONG SONG trái - phải (ví dụ: Tên cơ quan & Số văn bản bên trái / Quốc hiệu 'CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM', Tiêu ngữ, Địa danh ngày tháng bên phải; HOẶC 'Nơi nhận' bên trái / Chức danh & Chữ ký bên phải), BẮT BUỘC dùng block type='columns' với 'left' và 'right'!\n"
+        "2. Tiêu đề văn bản (VD: THÔNG BÁO, QUYẾT ĐỊNH, CÔNG VĂN, trích yếu 'Về việc...') căn giữa (align='center'), bold=true, size=14 (trích yếu size=13-14).\n"
+        "3. Các đoạn nội dung chính: dùng align='justify' và first_line_indent=true nếu dòng đầu có thụt vào so với lề trái.\n"
+        "4. Chữ ngày tháng năm (VD: 'Vũng Tàu, ngày ...') thường in nghiêng (italic=true), căn giữa ở cột phải.\n"
+        "5. Giữ chính xác tuyệt đối dấu tiếng Việt, số liệu, ký hiệu văn bản.\n\n"
+        "CHỈ trả về DUY NHẤT một JSON hợp lệ (không giải thích thêm) theo mẫu:\n"
         "{\n"
         '  "blocks": [\n'
-        '    {"type": "heading", "level": 1, "text": "Tiêu đề nếu có"},\n'
-        '    {"type": "paragraph", "text": "Nội dung đoạn văn"},\n'
-        '    {"type": "table", "rows": [["Cột 1", "Cột 2"], ["Giá trị 1", "Giá trị 2"]]}\n'
+        "    {\n"
+        '      "type": "columns",\n'
+        '      "col_widths_ratio": [0.45, 0.55],\n'
+        '      "left": [\n'
+        '        {"text": "TÊN CƠ QUAN CHỦ QUẢN", "align": "center", "bold": false, "italic": false, "size": 12},\n'
+        '        {"text": "TÊN CƠ QUAN BAN HÀNH", "align": "center", "bold": true, "underline": true, "size": 12},\n'
+        '        {"text": "Số: .../...", "align": "center", "size": 12, "space_before": 6}\n'
+        "      ],\n"
+        '      "right": [\n'
+        '        {"text": "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", "align": "center", "bold": true, "size": 12},\n'
+        '        {"text": "Độc lập - Tự do - Hạnh phúc", "align": "center", "bold": true, "underline": true, "size": 13},\n'
+        '        {"text": "Địa danh, ngày ... tháng ... năm ...", "align": "center", "italic": true, "size": 13, "space_before": 6}\n'
+        "      ]\n"
+        "    },\n"
+        "    {\n"
+        '      "type": "paragraph",\n'
+        '      "text": "THÔNG BÁO",\n'
+        '      "align": "center",\n'
+        '      "bold": true,\n'
+        '      "italic": false,\n'
+        '      "underline": false,\n'
+        '      "size": 14,\n'
+        '      "first_line_indent": false,\n'
+        '      "space_before": 10,\n'
+        '      "space_after": 4\n'
+        "    },\n"
+        "    {\n"
+        '      "type": "table",\n'
+        '      "col_aligns": ["center", "left", "right"],\n'
+        '      "bold_rows": [0],\n'
+        '      "rows": [["STT", "Nội dung", "Số tiền"], ["1", "Hạng mục A", "1.000.000"]]\n'
+        "    }\n"
         "  ]\n"
         "}\n"
-        "Lưu ý: giữ nguyên dấu tiếng Việt chính xác, không bỏ sót số liệu trong bảng."
     )
+
+    # Bề rộng vùng in chuẩn A4 (21cm - 3cm lề trái - 2cm lề phải = 16cm)
+    content_width_cm = 16.0
 
     with fitz.open(stream=pdf_bytes, filetype="pdf") as pdf_doc:
         total_pages = len(pdf_doc)
@@ -402,7 +550,7 @@ def ocr_pdf_to_docx_gemini(
             if progress_callback:
                 progress_callback(
                     idx / total_pages,
-                    f"Gemini AI đang đọc trang {idx + 1}/{total_pages}...",
+                    f"Gemini AI đang đọc & giữ bố cục trang {idx + 1}/{total_pages}...",
                 )
 
             img = render_pdf_page_to_image(pdf_doc, idx, dpi=dpi)
@@ -433,17 +581,73 @@ def ocr_pdf_to_docx_gemini(
                 blocks = [{"type": "paragraph", "text": (response.text or "").strip()}]
 
             for block in blocks:
-                btype = block.get("type", "paragraph")
-                if btype == "heading":
+                if not isinstance(block, dict):
+                    continue
+                btype = str(block.get("type", "paragraph")).lower()
+
+                if btype == "columns":
+                    left_items = block.get("left") or []
+                    right_items = block.get("right") or []
+                    ratio = block.get("col_widths_ratio") or [0.45, 0.55]
+                    try:
+                        r0, r1 = float(ratio[0]), float(ratio[1])
+                        total_r = r0 + r1 if (r0 + r1) > 0 else 1.0
+                        w_left = content_width_cm * (r0 / total_r)
+                        w_right = content_width_cm * (r1 / total_r)
+                    except Exception:
+                        w_left, w_right = content_width_cm * 0.45, content_width_cm * 0.55
+
+                    tbl = document.add_table(rows=1, cols=2)
+                    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                    tbl.autofit = False
+                    _set_docx_table_borderless(tbl)
+
+                    cell_left = tbl.cell(0, 0)
+                    cell_right = tbl.cell(0, 1)
+                    _set_cell_width_cm(cell_left, w_left)
+                    _set_cell_width_cm(cell_right, w_right)
+
+                    for c_cell, items in ((cell_left, left_items), (cell_right, right_items)):
+                        valid_items = [
+                            (it if isinstance(it, dict) else {"text": str(it)})
+                            for it in items
+                            if (isinstance(it, dict) and str(it.get("text", "")).strip())
+                            or (not isinstance(it, dict) and str(it).strip())
+                        ]
+                        for i_idx, it in enumerate(valid_items):
+                            _add_formatted_paragraph(
+                                c_cell,
+                                it,
+                                default_size=12,
+                                default_space_after=2,
+                                first_para=c_cell.paragraphs[0] if i_idx == 0 else None,
+                            )
+
+                    # Chừa khoảng trống nhỏ sau khối 2 cột
+                    spacer = document.add_paragraph()
+                    spacer.paragraph_format.space_before = Pt(0)
+                    spacer.paragraph_format.space_after = Pt(4)
+
+                elif btype == "heading":
                     text = str(block.get("text", "")).strip()
                     if text:
-                        level = int(block.get("level", 1))
-                        level = min(max(level, 1), 3)
-                        h = document.add_heading(text, level=level)
-                        for run in h.runs:
-                            run.font.name = "Times New Roman"
+                        _add_formatted_paragraph(
+                            document,
+                            {
+                                "text": text,
+                                "align": block.get("align", "center"),
+                                "bold": True,
+                                "italic": bool(block.get("italic", False)),
+                                "size": block.get("size", 14),
+                                "space_before": 8,
+                                "space_after": 4,
+                            },
+                        )
+
                 elif btype == "table":
                     rows = block.get("rows", [])
+                    col_aligns = block.get("col_aligns") or []
+                    bold_rows = set(int(r) for r in (block.get("bold_rows") or [0]) if isinstance(r, int))
                     if rows and isinstance(rows, list):
                         max_cols = max((len(r) for r in rows if isinstance(r, list)), default=0)
                         if max_cols > 0:
@@ -453,24 +657,41 @@ def ocr_pdf_to_docx_gemini(
                             for r_idx, row_data in enumerate(rows):
                                 if not isinstance(row_data, list):
                                     continue
+                                is_bold_row = r_idx in bold_rows
                                 for c_idx in range(max_cols):
-                                    val = str(row_data[c_idx]) if c_idx < len(row_data) and row_data[c_idx] is not None else ""
+                                    val = (
+                                        str(row_data[c_idx])
+                                        if c_idx < len(row_data) and row_data[c_idx] is not None
+                                        else ""
+                                    )
                                     cell = tbl.cell(r_idx, c_idx)
-                                    cell.text = val
-                                    for p in cell.paragraphs:
-                                        for run in p.runs:
-                                            run.font.name = "Times New Roman"
-                                            run.font.size = Pt(12)
-                                            if r_idx == 0:
-                                                run.bold = True
-                            document.add_paragraph("")
+                                    c_align = "center" if r_idx == 0 else (
+                                        col_aligns[c_idx] if c_idx < len(col_aligns) else "left"
+                                    )
+                                    _add_formatted_paragraph(
+                                        cell,
+                                        {
+                                            "text": val,
+                                            "align": c_align,
+                                            "bold": is_bold_row,
+                                            "size": 12,
+                                            "space_before": 2,
+                                            "space_after": 2,
+                                        },
+                                        first_para=cell.paragraphs[0],
+                                    )
+                            spacer = document.add_paragraph()
+                            spacer.paragraph_format.space_after = Pt(4)
+
                 else:
                     text = str(block.get("text", "")).strip()
                     if text:
-                        p = document.add_paragraph(text)
-                        for run in p.runs:
-                            run.font.name = "Times New Roman"
-                            run.font.size = Pt(12)
+                        _add_formatted_paragraph(
+                            document,
+                            block,
+                            default_size=13,
+                            default_space_after=5,
+                        )
 
             if idx < total_pages - 1:
                 document.add_page_break()
@@ -502,24 +723,34 @@ def ocr_pdf_to_excel_gemini(
         raise ValueError(err)
 
     client = _create_gemini_client(api_key)
-    extracted_sheets: list[tuple[str, list[list[Any]]]] = []
+    extracted_sheets: list[dict[str, Any]] = []
 
     prompt = (
         "Hãy trích xuất TẤT CẢ các bảng biểu có trong ảnh trang tài liệu này, "
-        "giữ nguyên chính xác cấu trúc cột và dòng, đúng dấu tiếng Việt và đúng số liệu.\n"
-        "Chỉ trả về DUY NHẤT một JSON hợp lệ theo đúng cấu trúc:\n"
+        "giữ nguyên chính xác tiêu đề báo cáo phía trên bảng, cấu trúc cột/dòng, gộp ô tiêu đề (nếu có), "
+        "dòng in đậm (tiêu đề, dòng Tổng cộng), căn lề từng cột, đúng dấu tiếng Việt và đúng số liệu.\n"
+        "Chỉ trả về DUY NHẤT một JSON hợp lệ (không giải thích thêm) theo đúng cấu trúc:\n"
         "{\n"
         '  "tables": [\n'
         "    {\n"
         '      "name": "Ten_bang_ngan_gon",\n'
+        '      "title_lines": ["TIÊU ĐỀ BÁO CÁO (nếu có)", "Đơn vị tính: đồng"],\n'
+        '      "header_row_count": 1,\n'
+        '      "bold_rows": [0, 3],\n'
+        '      "col_aligns": ["center", "left", "right"],\n'
+        '      "merges": [{"start_row": 0, "start_col": 0, "end_row": 0, "end_col": 0}],\n'
         '      "rows": [\n'
-        '        ["Cột 1", "Cột 2", "Cột 3"],\n'
-        '        ["Dòng 1", "100000", "12.5%"]\n'
+        '        ["STT", "Nội dung", "Số tiền"],\n'
+        '        ["1", "Hạng mục A", "100000"],\n'
+        '        ["", "Tổng cộng", "100000"]\n'
         "      ]\n"
         "    }\n"
         "  ]\n"
         "}\n"
-        "Nếu trang này không có bảng biểu nào, hãy trả về {\"tables\": []}."
+        "Lưu ý:\n"
+        "- Nếu không có ô gộp trong bảng, để \"merges\": [].\n"
+        "- Mọi hàng trong \"rows\" phải có CÙNG số cột (điền \"\" vào các ô bị gộp phủ qua).\n"
+        "- Nếu trang này không có bảng biểu nào, hãy trả về {\"tables\": []}."
     )
 
     with fitz.open(stream=pdf_bytes, filetype="pdf") as pdf_doc:
@@ -528,7 +759,7 @@ def ocr_pdf_to_excel_gemini(
             if progress_callback:
                 progress_callback(
                     idx / (total_pages + 1),
-                    f"Gemini AI đang trích xuất bảng trang {idx + 1}/{total_pages}...",
+                    f"Gemini AI đang trích xuất bảng & định dạng trang {idx + 1}/{total_pages}...",
                 )
 
             img = render_pdf_page_to_image(pdf_doc, idx, dpi=dpi)
@@ -561,7 +792,17 @@ def ocr_pdf_to_excel_gemini(
                 rows = tbl.get("rows", [])
                 if rows and isinstance(rows, list):
                     tbl_name = tbl.get("name") or f"Trang_{idx + 1}_Bang_{tbl_idx}"
-                    extracted_sheets.append((f"T{idx + 1}_{tbl_name}", rows))
+                    extracted_sheets.append(
+                        {
+                            "name": f"T{idx + 1}_{tbl_name}",
+                            "title_lines": tbl.get("title_lines") or [],
+                            "header_row_count": tbl.get("header_row_count", 1),
+                            "bold_rows": tbl.get("bold_rows") or [],
+                            "col_aligns": tbl.get("col_aligns") or [],
+                            "merges": tbl.get("merges") or [],
+                            "rows": rows,
+                        }
+                    )
 
     table_count = len(extracted_sheets)
     if table_count == 0:
@@ -569,11 +810,11 @@ def ocr_pdf_to_excel_gemini(
 
     if combine_sheets:
         combined_rows: list[list[Any]] = []
-        for idx, (_, rows) in enumerate(extracted_sheets):
+        for idx, sheet_dict in enumerate(extracted_sheets):
             if idx > 0:
                 combined_rows.append([])
-            combined_rows.extend(rows)
-        sheets_data = [("Tong_hop_AI", combined_rows)]
+            combined_rows.extend(sheet_dict["rows"])
+        sheets_data: Any = [("Tong_hop_AI", combined_rows)]
     else:
         sheets_data = extracted_sheets
 
