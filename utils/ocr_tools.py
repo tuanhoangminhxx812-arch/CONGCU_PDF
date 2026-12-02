@@ -12,6 +12,7 @@ import os
 import platform
 import re
 import shutil
+import time
 from typing import Any, Callable
 
 import fitz  # PyMuPDF
@@ -34,12 +35,9 @@ DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 def _configure_tesseract_cmd() -> str | None:
     """Tìm đường dẫn tesseract trên Linux/macOS/Windows và gán cho pytesseract."""
-    found = shutil.which("tesseract")
-    if found:
-        pytesseract.pytesseract.tesseract_cmd = found
-        return found
+    cmd: str | None = shutil.which("tesseract")
 
-    if platform.system() == "Windows":
+    if not cmd and platform.system() == "Windows":
         common_paths = [
             r"C:\Program Files\Tesseract-OCR\tesseract.exe",
             r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
@@ -47,9 +45,17 @@ def _configure_tesseract_cmd() -> str | None:
         ]
         for path in common_paths:
             if os.path.isfile(path):
-                pytesseract.pytesseract.tesseract_cmd = path
-                return path
-    return None
+                cmd = path
+                break
+
+    if cmd:
+        pytesseract.pytesseract.tesseract_cmd = cmd
+        # Trên Windows: tự động dùng thư mục tessdata người dùng nếu có sẵn gói tiếng Việt 'vie'
+        if platform.system() == "Windows" and not os.environ.get("TESSDATA_PREFIX"):
+            user_tessdata = os.path.expandvars(r"%LOCALAPPDATA%\Tesseract-OCR\tessdata")
+            if os.path.isfile(os.path.join(user_tessdata, "vie.traineddata")):
+                os.environ["TESSDATA_PREFIX"] = user_tessdata
+    return cmd
 
 
 def check_tesseract_status() -> dict[str, Any]:
@@ -457,7 +463,7 @@ def _parse_json_from_gemini(raw_text: str) -> dict[str, Any]:
 
 
 def _create_gemini_client(api_key: str):
-    """Khởi tạo Gemini client dùng api_version='v1beta' để hỗ trợ JSON mode ổn định."""
+    """Khởi tạo Gemini client dùng api_version='v1beta' để hỗ trợ đầy đủ tính năng."""
     from google import genai
     from google.genai import types
 
@@ -465,6 +471,93 @@ def _create_gemini_client(api_key: str):
         api_key=api_key.strip(),
         http_options=types.HttpOptions(api_version="v1beta"),
     )
+
+
+_TRANSIENT_GEMINI_MARKERS = (
+    "503",
+    "unavailable",
+    "high demand",
+    "overloaded",
+    "429",
+    "resource_exhausted",
+    "rate limit",
+    "quota",
+    "timeout",
+    "temporarily",
+)
+
+_FALLBACK_MODELS = {
+    "gemini-2.5-flash": ["gemini-2.5-flash-lite", "gemini-2.0-flash"],
+    "gemini-2.5-pro": ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+}
+
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    """Kiểm tra lỗi tạm thời do quá tải/giới hạn tốc độ của máy chủ Google Gemini."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_GEMINI_MARKERS)
+
+
+def _generate_content_with_retry(
+    client,
+    model_name: str,
+    contents: list[Any],
+    page_num: int,
+    total_pages: int,
+    progress_callback: ProgressCallback | None = None,
+    progress_ratio: float = 0.0,
+):
+    """Gọi Gemini API có tự động thử lại (exponential backoff) và đổi model dự phòng khi gặp lỗi 503/429."""
+    from google.genai import types
+
+    retry_delays = [3, 6, 12]
+    candidate_models = [model_name] + [
+        m for m in _FALLBACK_MODELS.get(model_name, ["gemini-2.5-flash-lite"]) if m != model_name
+    ]
+
+    last_exc: Exception | None = None
+
+    for m_idx, active_model in enumerate(candidate_models):
+        max_attempts = len(retry_delays) + 1 if m_idx == 0 else 2
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return client.models.generate_content(
+                    model=active_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(temperature=0.1),
+                )
+            except Exception as exc:
+                last_exc = exc
+                if not _is_transient_gemini_error(exc):
+                    # Lỗi không phải tạm thời (VD: sai API Key) -> dừng ngay
+                    raise RuntimeError(
+                        f"Lỗi khi gọi Gemini API ở trang {page_num}: {exc}. "
+                        "Vui lòng kiểm tra lại API Key."
+                    ) from exc
+
+                if attempt < max_attempts:
+                    wait_sec = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
+                    if progress_callback:
+                        progress_callback(
+                            progress_ratio,
+                            f"Máy chủ Gemini đang bận ở trang {page_num}/{total_pages} "
+                            f"({active_model}), tự động thử lại lần {attempt + 1}/{max_attempts} sau {wait_sec}s...",
+                        )
+                    time.sleep(wait_sec)
+                elif m_idx < len(candidate_models) - 1:
+                    next_model = candidate_models[m_idx + 1]
+                    if progress_callback:
+                        progress_callback(
+                            progress_ratio,
+                            f"Model {active_model} đang quá tải ở trang {page_num}/{total_pages}, "
+                            f"tự động chuyển sang {next_model}...",
+                        )
+                    time.sleep(2)
+
+    raise RuntimeError(
+        f"Máy chủ Google Gemini đang quá tải tạm thời ở trang {page_num}/{total_pages} "
+        f"(đã tự động thử lại nhiều lần). Anh vui lòng thử lại sau 1–2 phút nhé! Chi tiết: {last_exc}"
+    ) from last_exc
 
 
 def _image_to_png_bytes(img: Image.Image) -> bytes:
@@ -556,22 +649,20 @@ def ocr_pdf_to_docx_gemini(
             img = render_pdf_page_to_image(pdf_doc, idx, dpi=dpi)
             img_bytes = _image_to_png_bytes(img)
 
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=[
-                        types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                        prompt,
-                    ],
-                    config=types.GenerateContentConfig(
-                        temperature=0.1,
-                    ),
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Lỗi khi gọi Gemini API ở trang {idx + 1}: {exc}. "
-                    "Vui lòng kiểm tra lại API Key hoặc hạn mức sử dụng."
-                ) from exc
+            response = _generate_content_with_retry(
+                client=client,
+                model_name=model_name,
+                contents=[
+                    types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
+                    prompt,
+                ],
+                page_num=idx + 1,
+                total_pages=total_pages,
+                progress_callback=progress_callback,
+                progress_ratio=idx / total_pages,
+            )
+            if idx < total_pages - 1:
+                time.sleep(0.5)
 
             try:
                 parsed = _parse_json_from_gemini(response.text or "")
@@ -765,22 +856,20 @@ def ocr_pdf_to_excel_gemini(
             img = render_pdf_page_to_image(pdf_doc, idx, dpi=dpi)
             img_bytes = _image_to_png_bytes(img)
 
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=[
-                        types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                        prompt,
-                    ],
-                    config=types.GenerateContentConfig(
-                        temperature=0.1,
-                    ),
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Lỗi khi gọi Gemini API ở trang {idx + 1}: {exc}. "
-                    "Vui lòng kiểm tra lại API Key hoặc hạn mức sử dụng."
-                ) from exc
+            response = _generate_content_with_retry(
+                client=client,
+                model_name=model_name,
+                contents=[
+                    types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
+                    prompt,
+                ],
+                page_num=idx + 1,
+                total_pages=total_pages,
+                progress_callback=progress_callback,
+                progress_ratio=idx / total_pages,
+            )
+            if idx < total_pages - 1:
+                time.sleep(0.5)
 
             try:
                 parsed = _parse_json_from_gemini(response.text or "")
