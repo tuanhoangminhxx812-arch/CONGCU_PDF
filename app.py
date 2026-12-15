@@ -1,21 +1,28 @@
-"""Công cụ Xử lý PDF & Văn bản — Ứng dụng web Streamlit tối giản dành cho văn phòng.
+"""Công cụ Xử lý PDF & Văn bản — Phiên bản 100% OFFLINE.
 
-Triển khai sẵn sàng trên Streamlit Community Cloud (GitHub) và chạy tốt trên máy cá nhân.
+Tuyệt đối không gửi dữ liệu ra internet hay gọi bất kỳ API bên ngoài nào.
+Mọi thao tác xử lý PDF, OCR, làm sạch dữ liệu và khôi phục tên thật đều chạy cục bộ trên máy tính.
 """
 
 from __future__ import annotations
 
-import os
 import pathlib
 
 import streamlit as st
 
+from utils.anonymizer import (
+    CATEGORY_LABELS,
+    export_restored_docx,
+    load_mapping_from_bytes,
+    process_files_for_ai_offline,
+    restore_text_with_mapping,
+)
 from utils.ocr_tools import (
-    DEFAULT_GEMINI_MODEL,
+    check_rapidocr_status,
     check_tesseract_status,
-    ocr_pdf_to_docx_gemini,
+    ocr_pdf_to_docx_rapidocr,
     ocr_pdf_to_docx_tesseract,
-    ocr_pdf_to_excel_gemini,
+    ocr_pdf_to_excel_rapidocr,
     ocr_pdf_to_excel_tesseract,
 )
 from utils.office_converter import (
@@ -35,19 +42,33 @@ from utils.pdf_tools import (
 # Cấu hình trang & giao diện tối giản (Clean & Minimalist)
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="Công cụ Xử lý PDF & Văn bản",
-    page_icon="📄",
+    page_title="Công cụ Xử lý PDF & Văn bản (100% Offline)",
+    page_icon="🔒",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 CUSTOM_CSS = """
 <style>
-    /* Giới hạn độ rộng vùng nội dung chính cho dễ đọc */
     .block-container {
-        padding-top: 2rem;
+        padding-top: 1.5rem;
         padding-bottom: 3rem;
-        max-width: 980px;
+        max-width: 1020px;
+    }
+
+    /* Thanh cảnh báo chế độ 100% Offline màu xanh nổi bật trên đầu trang */
+    .offline-banner {
+        display: flex;
+        align-items: center;
+        gap: 0.6rem;
+        padding: 0.7rem 1.1rem;
+        border-radius: 10px;
+        background: #ECFDF5;
+        border: 1px solid #6EE7B7;
+        color: #065F46;
+        font-weight: 600;
+        font-size: 0.95rem;
+        margin-bottom: 1.1rem;
     }
 
     /* Thẻ tiêu đề chức năng */
@@ -69,15 +90,6 @@ CUSTOM_CSS = """
         font-size: 0.95rem;
     }
 
-    /* Thẻ hiển thị thông tin file */
-    .file-card {
-        padding: 0.75rem 1rem;
-        border-radius: 10px;
-        background: #FFFFFF;
-        border: 1px solid #E2E8F0;
-        margin-bottom: 0.5rem;
-    }
-
     /* Nhãn tiêu chuẩn định dạng */
     .badge-info {
         display: inline-block;
@@ -88,6 +100,22 @@ CUSTOM_CSS = """
         font-size: 0.82rem;
         font-weight: 500;
         border: 1px solid #BFDBFE;
+        margin-bottom: 0.75rem;
+    }
+
+    /* Hộp phân biệt File 1 (sạch) và File 2 (bí mật tại máy) */
+    .export-card-safe {
+        padding: 1rem 1.15rem;
+        border-radius: 10px;
+        background: #F0FDF4;
+        border: 1px solid #86EFAC;
+        margin-bottom: 0.75rem;
+    }
+    .export-card-secret {
+        padding: 1rem 1.15rem;
+        border-radius: 10px;
+        background: #FEF2F2;
+        border: 1px solid #FCA5A5;
         margin-bottom: 0.75rem;
     }
 
@@ -112,6 +140,12 @@ CUSTOM_CSS = """
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
+# Hiển thị banner bảo mật màu xanh ở đầu mọi trang
+st.markdown(
+    '<div class="offline-banner">🔒 Chế độ 100% Offline - Dữ liệu chỉ xử lý trên máy tính của bạn</div>',
+    unsafe_allow_html=True,
+)
+
 
 def format_file_size(num_bytes: int) -> str:
     """Hiển thị dung lượng file dễ đọc (KB / MB)."""
@@ -135,17 +169,6 @@ def render_header(title: str, subtitle: str) -> None:
     )
 
 
-def get_default_gemini_api_key() -> str:
-    """Lấy Gemini API Key dùng chung từ Streamlit Secrets hoặc biến môi trường (nếu đã cấu hình)."""
-    try:
-        secret_key = st.secrets.get("GEMINI_API_KEY", "")
-        if secret_key and str(secret_key).strip():
-            return str(secret_key).strip()
-    except Exception:
-        pass
-    return os.environ.get("GEMINI_API_KEY", "").strip()
-
-
 # ---------------------------------------------------------------------------
 # Thanh điều hướng bên trái (Sidebar)
 # ---------------------------------------------------------------------------
@@ -155,13 +178,12 @@ MENU_ITEMS = [
     "📝 PDF sang Word (.docx)",
     "📊 PDF sang Excel (.xlsx)",
     "📑 Word & Excel sang PDF",
+    "🛡️ Làm sạch & Khử nhận dạng cho AI",
 ]
 
-shared_api_key = get_default_gemini_api_key()
-
 with st.sidebar:
-    st.title("📄 Xử lý PDF & Văn bản")
-    st.caption("Bộ công cụ văn phòng trực tuyến — gọn nhẹ, bảo mật, dễ sử dụng.")
+    st.title("🔒 Xử lý PDF & Văn bản")
+    st.caption("Phiên bản 100% Offline • Không kết nối API ngoài • Bảo mật dữ liệu nội bộ.")
 
     selected_menu = st.radio(
         "Chọn chức năng",
@@ -170,63 +192,30 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("✨ Cấu hình AI (Tùy chọn)")
-
-    if shared_api_key:
-        st.success("Đã cấu hình sẵn Gemini AI dùng chung.", icon="✅")
-        with st.expander("Nhập API Key riêng (nếu muốn đổi)", expanded=False):
-            custom_api_key = st.text_input(
-                "Gemini API Key riêng",
-                type="password",
-                placeholder="Để trống để dùng key mặc định...",
-            )
-        gemini_api_key = custom_api_key.strip() or shared_api_key
-    else:
-        gemini_api_key = st.text_input(
-            "Gemini API Key",
-            type="password",
-            placeholder="Nhập API Key nếu dùng OCR AI...",
-            help=(
-                "Không bắt buộc. Nhập Gemini API Key giúp nhận diện file PDF scan có "
-                "bảng biểu phức tạp chính xác hơn hẳn khi chuyển sang Word/Excel."
-            ),
-        ).strip()
-
-    gemini_model = DEFAULT_GEMINI_MODEL
-    if gemini_api_key:
-        gemini_model = st.selectbox(
-            "Mô hình Gemini",
-            options=["gemini-2.5-flash", "gemini-2.5-pro"],
-            index=0,
-            help="gemini-2.5-flash xử lý nhanh và tiết kiệm; gemini-2.5-pro phù hợp bảng rất phức tạp.",
-        )
-        if not shared_api_key:
-            st.success("Đã sẵn sàng chế độ OCR bằng Gemini AI.", icon="✅")
-    else:
-        st.caption(
-            "Chưa có key? Lấy miễn phí tại "
-            "[Google AI Studio](https://aistudio.google.com/apikey)."
-        )
-
-    st.divider()
-    with st.expander("ℹ️ Trạng thái hệ thống", expanded=False):
+    with st.expander("ℹ️ Trạng thái công cụ Offline", expanded=True):
+        rapid_status = check_rapidocr_status()
         tess_status = check_tesseract_status()
         office_status = check_office_converter_status()
 
-        if tess_status["available"]:
-            vie_txt = "có tiếng Việt" if tess_status["has_vie"] else "thiếu gói 'vie'"
-            st.markdown(f"- **Tesseract OCR:** ✅ Sẵn sàng ({vie_txt})")
+        if rapid_status["available"]:
+            st.markdown("- **RapidOCR (ONNX Offline):** ✅ Sẵn sàng")
         else:
-            st.markdown("- **Tesseract OCR:** ⚠️ Chưa cài trên máy này")
+            st.markdown("- **RapidOCR (ONNX Offline):** ⚠️ Chưa cài")
+
+        if tess_status["available"]:
+            vie_txt = "có tiếng Việt" if tess_status["has_vie"] else "chỉ có tiếng Anh"
+            st.markdown(f"- **Tesseract OCR Offline:** ✅ Sẵn sàng ({vie_txt})")
+        else:
+            st.markdown("- **Tesseract OCR Offline:** ➖ Chưa cài (tùy chọn)")
 
         if office_status["libreoffice_available"]:
             st.markdown("- **LibreOffice:** ✅ Sẵn sàng")
         elif office_status["docx2pdf_fallback"]:
-            st.markdown("- **Chuyển Office:** ⚠️ Dùng dự phòng MS Word (`docx2pdf`)")
+            st.markdown("- **Chuyển Office:** ⚠️ Dự phòng MS Word (`docx2pdf`)")
         else:
-            st.markdown("- **LibreOffice:** ⚠️ Chưa cài trên máy này")
+            st.markdown("- **LibreOffice:** ⚠️ Chưa cài trên máy")
 
-        st.caption("Mọi file tải lên chỉ được xử lý tạm thời trong bộ nhớ và tự động xóa ngay sau đó.")
+        st.caption("Toàn bộ file chỉ được xử lý tạm trong RAM/ổ đĩa cục bộ, tuyệt đối không gửi ra internet.")
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +239,6 @@ def render_merge_pdf() -> None:
         st.session_state.pop("merge_order", None)
         return
 
-    # Tạo khóa định danh ổn định cho từng file vừa tải lên
     file_map = {}
     valid_keys = []
     invalid_messages = []
@@ -276,7 +264,6 @@ def render_merge_pdf() -> None:
     if not valid_keys:
         return
 
-    # Đồng bộ thứ tự lưu trong session_state
     current_order = st.session_state.get("merge_order", [])
     synced_order = [k for k in current_order if k in file_map]
     for k in valid_keys:
@@ -284,7 +271,6 @@ def render_merge_pdf() -> None:
             synced_order.append(k)
     st.session_state["merge_order"] = synced_order
 
-    # Thanh công cụ sắp xếp nhanh
     col_title, col_az, col_rev = st.columns([5, 1.5, 1.5])
     with col_title:
         total_pages = sum(file_map[k]["pages"] for k in synced_order)
@@ -302,7 +288,6 @@ def render_merge_pdf() -> None:
             st.session_state["merge_order"] = list(reversed(synced_order))
             st.rerun()
 
-    # Hiển thị từng file với nút Lên / Xuống
     for idx, key in enumerate(synced_order):
         info = file_map[key]
         c_idx, c_name, c_meta, c_up, c_down = st.columns([0.6, 5.4, 2.4, 0.8, 0.8])
@@ -491,12 +476,12 @@ def render_split_pdf() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. CHỨC NĂNG CHUYỂN PDF SANG WORD (.DOCX) - CÓ HỖ TRỢ OCR
+# 3. CHỨC NĂNG CHUYỂN PDF SANG WORD (.DOCX) — 100% OFFLINE
 # ---------------------------------------------------------------------------
 def render_pdf_to_word() -> None:
     render_header(
-        "📝 Chuyển PDF sang Word (.docx)",
-        "Hỗ trợ cả PDF gốc dạng chữ (giữ bố cục) và PDF scan dạng ảnh (OCR tiếng Việt & Gemini AI).",
+        "📝 Chuyển PDF sang Word (.docx) — 100% Offline",
+        "Hỗ trợ PDF gốc dạng chữ (giữ bố cục) và PDF scan dạng ảnh bằng RapidOCR / Tesseract ngay trên máy.",
     )
 
     uploaded = st.file_uploader("Chọn file PDF cần chuyển sang Word", type=["pdf"], key="word_uploader")
@@ -515,18 +500,25 @@ def render_pdf_to_word() -> None:
     )
 
     mode = st.radio(
-        "Chọn chế độ xử lý phù hợp với file của bạn",
+        "Chọn chế độ xử lý (100% chạy trên máy)",
         options=[
-            "PDF gốc (dạng chữ) — giữ nguyên bố cục, bảng biểu",
-            "PDF Scan (dạng ảnh - OCR bằng Tesseract tiếng Việt)",
-            "PDF Scan nâng cao (OCR bằng Gemini AI — chuẩn bảng biểu phức tạp)",
+            "PDF gốc (dạng chữ) — giữ nguyên bố cục, bảng biểu (pdf2docx)",
+            "PDF Scan (OCR Offline bằng RapidOCR — nhanh, không cần cài phần mềm ngoài)",
+            "PDF Scan (OCR Offline bằng Tesseract tiếng Việt — chuẩn dấu tiếng Việt)",
         ],
     )
 
     ocr_lang = "vie+eng"
-    ocr_dpi = 250
+    ocr_dpi = 240
 
-    if "Tesseract" in mode:
+    if "RapidOCR" in mode:
+        ocr_dpi = st.select_slider(
+            "Độ nét ảnh quét (DPI)",
+            options=[180, 220, 260, 300],
+            value=220,
+            key="word_rapid_dpi",
+        )
+    elif "Tesseract" in mode:
         c1, c2 = st.columns(2)
         with c1:
             ocr_lang = st.selectbox(
@@ -537,23 +529,14 @@ def render_pdf_to_word() -> None:
                     "vie": "Chỉ Tiếng Việt",
                     "eng": "Chỉ Tiếng Anh",
                 }[x],
+                key="word_tess_lang",
             )
         with c2:
             ocr_dpi = st.select_slider(
                 "Độ nét ảnh quét (DPI)",
                 options=[200, 250, 300],
                 value=250,
-                help="DPI càng cao chữ càng nét nhưng thời gian xử lý lâu hơn một chút.",
-            )
-    elif "Gemini AI" in mode:
-        if not gemini_api_key.strip():
-            st.warning(
-                "Bạn chưa nhập **Gemini API Key** ở thanh bên trái. "
-                "Hãy nhập API Key để sử dụng chế độ OCR nâng cao bằng AI."
-            )
-        else:
-            st.info(
-                f"Đang sử dụng mô hình **{gemini_model}** để đọc chính xác nội dung và bảng biểu phức tạp."
+                key="word_tess_dpi",
             )
 
     if st.button("📝 Chuyển sang Word (.docx)", type="primary"):
@@ -565,23 +548,22 @@ def render_pdf_to_word() -> None:
             status_text.caption(msg)
 
         try:
-            with st.spinner("Đang xử lý tài liệu, vui lòng chờ trong giây lát..."):
+            with st.spinner("Đang xử lý cục bộ trên máy tính..."):
                 if mode.startswith("PDF gốc"):
                     docx_bytes = convert_native_pdf_to_docx(
                         pdf_bytes, progress_callback=_on_progress
                     )
-                elif "Tesseract" in mode:
-                    docx_bytes = ocr_pdf_to_docx_tesseract(
+                elif "RapidOCR" in mode:
+                    docx_bytes = ocr_pdf_to_docx_rapidocr(
                         pdf_bytes,
-                        lang=ocr_lang,
                         dpi=ocr_dpi,
                         progress_callback=_on_progress,
                     )
                 else:
-                    docx_bytes = ocr_pdf_to_docx_gemini(
+                    docx_bytes = ocr_pdf_to_docx_tesseract(
                         pdf_bytes,
-                        api_key=gemini_api_key,
-                        model_name=gemini_model,
+                        lang=ocr_lang,
+                        dpi=ocr_dpi,
                         progress_callback=_on_progress,
                     )
 
@@ -604,11 +586,11 @@ def render_pdf_to_word() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. CHỨC NĂNG CHUYỂN PDF SANG EXCEL (.XLSX) - CÓ HỖ TRỢ OCR
+# 4. CHỨC NĂNG CHUYỂN PDF SANG EXCEL (.XLSX) — 100% OFFLINE
 # ---------------------------------------------------------------------------
 def render_pdf_to_excel() -> None:
     render_header(
-        "📊 Chuyển PDF sang Excel (.xlsx)",
+        "📊 Chuyển PDF sang Excel (.xlsx) — 100% Offline",
         "Trích xuất bảng biểu từ PDF gốc hoặc PDF scan sang file Excel chuẩn định dạng văn phòng.",
     )
     st.markdown(
@@ -632,11 +614,11 @@ def render_pdf_to_excel() -> None:
     )
 
     mode = st.radio(
-        "Chọn chế độ trích xuất bảng",
+        "Chọn chế độ trích xuất bảng (100% chạy trên máy)",
         options=[
             "PDF gốc (dạng chữ) — trích xuất bảng bằng pdfplumber",
-            "PDF Scan (OCR bằng Tesseract tiếng Việt)",
-            "PDF Scan nâng cao (OCR bằng Gemini AI — giữ nguyên cấu trúc cột/dòng)",
+            "PDF Scan (OCR Offline bằng RapidOCR — nhanh, gọn)",
+            "PDF Scan (OCR Offline bằng Tesseract tiếng Việt)",
         ],
     )
 
@@ -651,11 +633,6 @@ def render_pdf_to_excel() -> None:
                 "eng": "Chỉ Tiếng Anh",
             }[x],
             key="excel_ocr_lang",
-        )
-    elif "Gemini AI" in mode and not gemini_api_key.strip():
-        st.warning(
-            "Bạn chưa nhập **Gemini API Key** ở thanh bên trái. "
-            "Hãy nhập API Key để dùng Gemini AI trích xuất bảng phức tạp."
         )
 
     combine_sheets = st.checkbox(
@@ -680,18 +657,16 @@ def render_pdf_to_excel() -> None:
                         combine_sheets=combine_sheets,
                         progress_callback=_on_progress,
                     )
-                elif "Tesseract" in mode:
-                    xlsx_bytes, table_count = ocr_pdf_to_excel_tesseract(
+                elif "RapidOCR" in mode:
+                    xlsx_bytes, table_count = ocr_pdf_to_excel_rapidocr(
                         pdf_bytes,
-                        lang=ocr_lang,
                         combine_sheets=combine_sheets,
                         progress_callback=_on_progress,
                     )
                 else:
-                    xlsx_bytes, table_count = ocr_pdf_to_excel_gemini(
+                    xlsx_bytes, table_count = ocr_pdf_to_excel_tesseract(
                         pdf_bytes,
-                        api_key=gemini_api_key,
-                        model_name=gemini_model,
+                        lang=ocr_lang,
                         combine_sheets=combine_sheets,
                         progress_callback=_on_progress,
                     )
@@ -721,7 +696,7 @@ def render_pdf_to_excel() -> None:
 def render_office_to_pdf() -> None:
     render_header(
         "📑 Chuyển Word & Excel sang PDF",
-        "Chuyển đổi nhanh file .docx, .doc, .xlsx, .xls sang định dạng PDF chuẩn in ấn.",
+        "Chuyển đổi nhanh file .docx, .doc, .xlsx, .xls sang định dạng PDF chuẩn in ấn ngay trên máy.",
     )
 
     status = check_office_converter_status()
@@ -735,13 +710,8 @@ def render_office_to_pdf() -> None:
             else:
                 st.warning(
                     "**Lưu ý trên Windows:** Chưa phát hiện LibreOffice trên máy này. "
-                    "Bạn có thể cài miễn phí tại [libreoffice.org](https://www.libreoffice.org/download/) "
-                    "hoặc triển khai lên **Streamlit Community Cloud** (đã tự động cấu hình sẵn qua `packages.txt`)."
+                    "Hãy cài miễn phí LibreOffice để chuyển cả Word & Excel sang PDF hoàn toàn offline."
                 )
-        else:
-            st.warning(
-                "Chưa phát hiện LibreOffice trên hệ thống. Vui lòng đảm bảo gói `libreoffice` đã được cài đặt."
-            )
 
     uploaded = st.file_uploader(
         "Chọn file Word (.docx, .doc) hoặc Excel (.xlsx, .xls)",
@@ -776,6 +746,282 @@ def render_office_to_pdf() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 6. TAB MỚI: LÀM SẠCH & KHỬ NHẬN DẠNG CHO AI (OFFLINE) + KHÔI PHỤC TÊN THẬT
+# ---------------------------------------------------------------------------
+def render_ai_anonymizer() -> None:
+    render_header(
+        "🛡️ Làm sạch & Khử nhận dạng cho AI (100% Offline)",
+        "Loại bỏ ảnh, chữ ký, con dấu đỏ và ẩn toàn bộ thông tin nhạy cảm trước khi đưa tài liệu lên AI — kèm công cụ khôi phục tên thật ngay trên máy.",
+    )
+
+    tab_clean, tab_restore = st.tabs(
+        [
+            "🧹 Bước 1: Làm sạch & Ẩn thông tin nhạy cảm",
+            "🔄 Bước 2: Khôi phục tên thật từ kết quả AI",
+        ]
+    )
+
+    # --- SUB-TAB 1: LÀM SẠCH & KHỬ NHẬN DẠNG ---
+    with tab_clean:
+        uploaded_files = st.file_uploader(
+            "Tải lên 1 hoặc nhiều file tài liệu (PDF gốc/scan, Word .docx, Excel .xlsx, .txt)",
+            type=["pdf", "docx", "xlsx", "txt"],
+            accept_multiple_files=True,
+            key="anon_uploader",
+            help="Hệ thống chỉ trích xuất văn bản & bảng biểu, tự động loại bỏ hoàn toàn hình ảnh, chữ ký và con dấu đỏ.",
+        )
+
+        st.markdown("**1. Tự động quét & ẩn dữ liệu nhạy cảm (100% Offline):**")
+        c1, c2, c3, c4 = st.columns(4)
+        mask_org = c1.checkbox("Tên Công ty / Đơn vị → `[DON_VI_x]`", value=True)
+        mask_person = c2.checkbox("Họ tên cá nhân → `[CA_NHAN_x]`", value=True)
+        mask_address = c3.checkbox("Địa chỉ → `[DIA_CHI_x]`", value=True)
+        mask_cccd = c4.checkbox("CCCD/CMND → `[CCCD_x]`", value=True)
+
+        c5, c6, c7, c8 = st.columns(4)
+        mask_phone = c5.checkbox("Số ĐT → `[SDT_x]`", value=True)
+        mask_email = c6.checkbox("Email → `[EMAIL_x]`", value=True)
+        mask_mst = c7.checkbox("Mã số thuế → `[MST_x]`", value=True)
+        mask_stk = c8.checkbox("Số TK NH → `[STK_x]`", value=True)
+
+        st.markdown("**2. Danh sách từ khóa cần ẩn thủ công (mỗi dòng 1 từ khóa):**")
+        manual_raw = st.text_area(
+            "Nhập tên công ty, nhà thầu, lãnh đạo, địa chỉ...",
+            height=130,
+            placeholder=(
+                "Ví dụ (mỗi dòng 1 từ):\n"
+                "Công ty Điện lực Vũng Tàu\n"
+                "Trần Thanh Hải\n"
+                "Ngân hàng Thương mại Cổ phần Hàng Hải Việt Nam\n"
+                "DON_VI: Nhà thầu ABC\n"
+                "CA_NHAN: Nguyễn Văn B"
+            ),
+            help=(
+                "Tự động phân loại thành [DON_VI_x], [CA_NHAN_x], [DIA_CHI_x]. "
+                "Bạn cũng có thể chủ động ghi tiền tố như 'DON_VI: Tên đơn vị' hoặc 'CA_NHAN: Họ tên'."
+            ),
+            label_visibility="collapsed",
+        )
+
+        ocr_engine_choice = st.selectbox(
+            "Công cụ OCR Offline (chỉ dùng nếu file PDF tải lên là bản scan dạng ảnh)",
+            options=["auto", "rapidocr", "tesseract"],
+            format_func=lambda x: {
+                "auto": "Tự động (Ưu tiên Tesseract tiếng Việt, dự phòng RapidOCR)",
+                "rapidocr": "RapidOCR (ONNX Offline - nhanh)",
+                "tesseract": "Tesseract OCR Offline (Tiếng Việt vie+eng)",
+            }[x],
+        )
+
+        if st.button("🛡️ Làm sạch & Khử nhận dạng ngay (Offline)", type="primary"):
+            if not uploaded_files:
+                st.warning("Vui lòng tải lên ít nhất 1 file (PDF, Word, Excel hoặc TXT).")
+            else:
+                progress_bar = st.progress(0.0)
+                status_text = st.empty()
+
+                def _on_progress(pct: float, msg: str) -> None:
+                    progress_bar.progress(min(max(pct, 0.0), 1.0))
+                    status_text.caption(msg)
+
+                try:
+                    manual_keywords = [
+                        line.strip() for line in manual_raw.splitlines() if line.strip()
+                    ]
+                    payload = [(f.name, f.getvalue()) for f in uploaded_files]
+                    with st.spinner("Đang trích xuất & khử nhận dạng 100% cục bộ trên máy..."):
+                        result = process_files_for_ai_offline(
+                            files=payload,
+                            manual_keywords=manual_keywords,
+                            mask_cccd=mask_cccd,
+                            mask_phone=mask_phone,
+                            mask_email=mask_email,
+                            mask_mst=mask_mst,
+                            mask_stk=mask_stk,
+                            mask_org=mask_org,
+                            mask_person=mask_person,
+                            mask_address=mask_address,
+                            ocr_engine=ocr_engine_choice,
+                            progress_callback=_on_progress,
+                        )
+                    progress_bar.progress(1.0)
+                    status_text.empty()
+                    st.session_state["clean_ai_result"] = result
+                except Exception as exc:
+                    progress_bar.empty()
+                    status_text.empty()
+                    st.error(f"Lỗi khi làm sạch dữ liệu: {exc}")
+
+        # Hiển thị kết quả Preview & nút tải 2 file riêng biệt
+        res = st.session_state.get("clean_ai_result")
+        if res:
+            st.divider()
+            total_masked = res["total_masked"]
+            records = res["mapping_records"]
+            summary = res["summary_counts"]
+
+            st.success(
+                f"Hoàn tất làm sạch! Đã loại bỏ toàn bộ hình ảnh/chữ ký/con dấu và ẩn **{total_masked} lượt** "
+                f"({len(records)} mục riêng biệt) thông tin nhạy cảm."
+            )
+
+            if summary:
+                cols = st.columns(min(len(summary), 5))
+                for idx, (cat, cnt) in enumerate(summary.items()):
+                    cols[idx % len(cols)].metric(CATEGORY_LABELS.get(cat, cat), f"{cnt} lượt")
+
+            # Preview nội dung sạch
+            st.subheader("👁️ Xem trước nội dung sau khi làm sạch (kiểm tra trước khi gửi lên AI)")
+            st.text_area(
+                "Nội dung sạch (Preview)",
+                value=res["clean_text"],
+                height=260,
+                label_visibility="collapsed",
+            )
+
+            if records:
+                with st.expander(f"📋 Xem bảng ánh xạ giải mã ({len(records)} mục đã ẩn)", expanded=False):
+                    table_preview = [
+                        {
+                            "Mã giả (trên AI)": r["token"],
+                            "Thông tin thật": r["original"],
+                            "Loại dữ liệu": r["category_label"],
+                            "Số lần": r["count"],
+                        }
+                        for r in records
+                    ]
+                    st.dataframe(table_preview, use_container_width=True, hide_index=True)
+
+            st.divider()
+            col_f1, col_f2 = st.columns(2)
+
+            with col_f1:
+                st.markdown(
+                    """
+                    <div class="export-card-safe">
+                        <strong>✅ FILE 1: File sạch (AN TOÀN để đưa lên AI)</strong><br>
+                        <small>Đã loại bỏ ảnh, chữ ký, con dấu và thay thế toàn bộ thông tin nhạy cảm. File Excel chuẩn Times New Roman cỡ 12.</small>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                d1, d2 = st.columns(2)
+                with d1:
+                    st.download_button(
+                        label="⬇️ Tải File sạch (.txt)",
+                        data=res["clean_txt_bytes"],
+                        file_name="file_sach_cho_AI.txt",
+                        mime="text/plain; charset=utf-8",
+                        use_container_width=True,
+                    )
+                with d2:
+                    st.download_button(
+                        label="⬇️ Tải File sạch (.xlsx)",
+                        data=res["clean_xlsx_bytes"],
+                        file_name="file_sach_cho_AI.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+
+            with col_f2:
+                st.markdown(
+                    """
+                    <div class="export-card-secret">
+                        <strong>🔐 FILE 2: Bảng ánh xạ giải mã (CHỈ LƯU TẠI MÁY)</strong><br>
+                        <small>⚠️ TUYỆT ĐỐI KHÔNG gửi file này lên AI! Dùng file này ở Bước 2 để khôi phục lại tên thật.</small>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                m1, m2 = st.columns(2)
+                with m1:
+                    st.download_button(
+                        label="⬇️ Tải Bảng ánh xạ (.json)",
+                        data=res["mapping_json_bytes"],
+                        file_name="bang_anh_xa_BI_MAT.json",
+                        mime="application/json",
+                        use_container_width=True,
+                    )
+                with m2:
+                    st.download_button(
+                        label="⬇️ Tải Bảng ánh xạ (.xlsx)",
+                        data=res["mapping_xlsx_bytes"],
+                        file_name="bang_anh_xa_BI_MAT.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+
+    # --- SUB-TAB 2: KHÔI PHỤC TÊN THẬT ---
+    with tab_restore:
+        st.markdown(
+            "Sau khi AI xử lý xong File sạch (File 1) và trả về kết quả có chứa các mã như "
+            "`[DON_VI_1]`, `[CA_NHAN_1]`, `[CCCD_1]`..., hãy dán kết quả vào đây cùng với "
+            "**File bảng ánh xạ (File 2)** để đổi ngược về tên thật hoàn toàn offline."
+        )
+
+        mapping_file = st.file_uploader(
+            "1. Tải lên File bảng ánh xạ giải mã (File 2: .json hoặc .xlsx)",
+            type=["json", "xlsx"],
+            key="restore_mapping_uploader",
+        )
+
+        ai_response_text = st.text_area(
+            "2. Dán đoạn văn bản kết quả từ AI trả về",
+            height=220,
+            placeholder="Dán nội dung AI trả về có chứa [DON_VI_1], [CA_NHAN_1], [STK_1]...",
+        )
+
+        if st.button("🔄 Khôi phục tên thật ngay (Offline)", type="primary"):
+            if not mapping_file:
+                st.warning("Vui lòng tải lên File bảng ánh xạ (.json hoặc .xlsx) trước.")
+            elif not ai_response_text.strip():
+                st.warning("Vui lòng dán đoạn văn bản kết quả từ AI cần khôi phục.")
+            else:
+                try:
+                    token_map = load_mapping_from_bytes(
+                        mapping_file.getvalue(), mapping_file.name
+                    )
+                    restored_text, replaced_count = restore_text_with_mapping(
+                        ai_response_text, token_map
+                    )
+                    st.session_state["restored_result"] = {
+                        "text": restored_text,
+                        "count": replaced_count,
+                        "docx_bytes": export_restored_docx(restored_text),
+                    }
+                except Exception as exc:
+                    st.error(f"Không thể khôi phục: {exc}")
+
+        restored = st.session_state.get("restored_result")
+        if restored:
+            st.success(
+                f"Đã khôi phục thành công **{restored['count']} mã giả** về lại thông tin thật ngay trên máy tính!"
+            )
+            st.text_area(
+                "Kết quả đã khôi phục tên thật",
+                value=restored["text"],
+                height=260,
+            )
+            r1, r2 = st.columns(2)
+            with r1:
+                st.download_button(
+                    label="⬇️ Tải kết quả khôi phục (.txt)",
+                    data=restored["text"].encode("utf-8"),
+                    file_name="ket_qua_khoi_phuc.txt",
+                    mime="text/plain; charset=utf-8",
+                    use_container_width=True,
+                )
+            with r2:
+                st.download_button(
+                    label="⬇️ Tải kết quả khôi phục (.docx)",
+                    data=restored["docx_bytes"],
+                    file_name="ket_qua_khoi_phuc.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True,
+                )
+
+
+# ---------------------------------------------------------------------------
 # Điều hướng nội dung chính
 # ---------------------------------------------------------------------------
 if selected_menu == MENU_ITEMS[0]:
@@ -788,3 +1034,5 @@ elif selected_menu == MENU_ITEMS[3]:
     render_pdf_to_excel()
 elif selected_menu == MENU_ITEMS[4]:
     render_office_to_pdf()
+elif selected_menu == MENU_ITEMS[5]:
+    render_ai_anonymizer()
